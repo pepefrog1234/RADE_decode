@@ -11,14 +11,15 @@
 import Foundation
 
 final class IcomPacketBuilder {
-    /// Random 32-bit local station ID, sent as `sentid`.
-    let myId: UInt32
+    /// Random 32-bit local station ID, sent as `sentid` (replaced when we
+    /// take over a previous session of ours — see `adopt`).
+    private(set) var myId: UInt32
     /// Radio's station ID, learned from the "I am here" reply.
     var remoteId: UInt32?
 
     /// Session token, learned from the login response.
     var token: UInt32?
-    private let tokenRequest: UInt16
+    private(set) var tokenRequest: UInt16
 
     private let username: String
     private let password: String
@@ -225,15 +226,18 @@ final class IcomPacketBuilder {
         return tokenTemplate!
     }
 
-    /// Reply to a status request (radio asks us to confirm).
-    func statusReply(to request: Data) -> Data {
-        typealias c = ControlField
-        typealias t = TokenField
-        var r = request
-        r[c.sendId] = request[c.recvId]
-        r[c.recvId] = request[c.sendId]
-        r[t.reqReply] = Data(le: UInt8(1))
-        return r
+    /// Continue as another session of ours (IcomControlStream.adoptSession):
+    /// switch every id and the token the radio keys on, and drop the cached
+    /// packet templates that embed them.
+    func adopt(myId: UInt32, remoteId: UInt32, tokenRequest: UInt16, token: UInt32) {
+        self.myId = myId
+        self.remoteId = remoteId
+        self.tokenRequest = tokenRequest
+        self.token = token
+        idleTemplate = nil
+        pingTemplate = nil
+        tokenTemplate = nil
+        civHeaderTemplate = nil
     }
 
     // MARK: - Connection info (stream request)

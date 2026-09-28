@@ -23,6 +23,10 @@ class IcomUDPStream {
     let queue: DispatchQueue
     let builder: IcomPacketBuilder
     private(set) var connection: NWConnection?
+    /// Our IPv4 address on this link (from the socket once ready), e.g.
+    /// "192.168.11.23" — tells our own previous session from another
+    /// client's in the radio's status broadcast.
+    private(set) var localHost = ""
 
     /// Diagnostics / lifecycle callbacks (invoked on `queue`).
     var onState: ((String) -> Void)?
@@ -126,6 +130,10 @@ class IcomUDPStream {
         switch state {
         case .ready:
             let local = connection?.currentPath?.localEndpoint.map { "\($0)" } ?? "?"
+            if case .hostPort(let host, _)? = connection?.currentPath?.localEndpoint {
+                // Drop any "%en0" interface suffix.
+                localHost = "\(host)".split(separator: "%").first.map(String.init) ?? ""
+            }
             appLog("Icom[\(label)]: NWConnection ready (local=\(local))")
             startConnection()
             startReceive()

@@ -240,10 +240,14 @@ struct RadioControlPanel: View {
                 Circle()
                     .fill(viewModel.radioConnected ? .green : (viewModel.radioConnecting ? .yellow : .gray))
                     .frame(width: 8, height: 8)
-                Text(viewModel.radioConnected ? (viewModel.radioName.isEmpty ? "IC-705" : viewModel.radioName)
-                                              : (viewModel.radioConnecting ? "Connecting…" : "Not connected"))
+                Text(viewModel.radioConnected
+                     ? (viewModel.radioStreamStatusText.isEmpty
+                        ? (viewModel.radioName.isEmpty ? "IC-705" : viewModel.radioName)
+                        : viewModel.radioStreamStatusText)
+                     : (viewModel.radioConnecting ? "Connecting…" : "Not connected"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Text(freqText)
                     .font(.system(size: 16, weight: .bold, design: .monospaced))

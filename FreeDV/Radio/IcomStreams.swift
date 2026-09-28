@@ -26,13 +26,56 @@ final class IcomControlStream: IcomUDPStream {
     /// Fired once the control link is fully established (capabilities received).
     var onFullyConnected: (() -> Void)?
 
-    /// Re-send the stream request (conninfo). Nudges the radio's audio
-    /// session back to life when it stops streaming PCM after an over —
-    /// much gentler than a full reconnect. Call on the stream queue.
-    func resendConnInfo() {
-        appLog("Icom[control]: re-sending conninfo (audio session nudge)")
+    /// Who the radio says owns its audio/CI-V streams (from its 0x90 status
+    /// broadcast).
+    enum StreamOwner {
+        /// The ids/token in the broadcast are this session's: the streams are ours.
+        case thisSession
+        /// Same IP as ours but another login's ids/token: the session an
+        /// unclean exit (crash, kill, WiFi drop) left behind on the radio.
+        case previousSessionOfThisPhone(radioId: UInt32, clientId: UInt32,
+                                        tokRequest: UInt16, token: UInt32)
+        /// Another client (different address).
+        case other
+    }
+
+    /// What the radio said about our stream request / its stream owner.
+    enum StreamStatus {
+        /// 0x50 status, error 0: the radio streams to these ports.
+        case granted(civPort: UInt16, audioPort: UInt16)
+        /// 0x50 status, error 0xffffffff: refused — the radio still holds
+        /// another session and won't stream to us until that one expires.
+        case refused
+        /// 0x50 status, disc = 1: the radio tore our streams down.
+        case radioDisconnected
+        /// 0x90 broadcast: the streams are owned by `computer` at `ip`.
+        case busy(by: String, ip: String, owner: StreamOwner)
+        /// 0x90 broadcast: nobody owns the streams.
+        case available
+    }
+    /// Fired on the stream queue for every stream-status packet.
+    var onStreamStatus: ((StreamStatus) -> Void)?
+
+    /// (Re-)send the stream request (conninfo): asks the radio to stream
+    /// audio/CI-V to our ports. Also the nudge that revives the radio's audio
+    /// session when it stops streaming PCM. Stream queue only.
+    func requestStream() {
+        appLog("Icom[control]: requesting audio/CI-V streams (conninfo)")
         send(data: builder.connInfoPacket(radioName: radioName, civPort: civPort,
                                           audioPort: audioPort, enableRx: true, enableTx: enableTx))
+    }
+
+    /// Continue as this phone's previous session (see StreamOwner). The radio
+    /// keys the stream owner by the ids/token in its packets; from the same
+    /// address it can't tell the takeover from the original client —
+    /// kappanhang recovers from an unclean exit this way ("stuff can change
+    /// because of a previous login") instead of waiting minutes for the
+    /// radio to expire the old session. Our fresh login is left to time out
+    /// on the radio. Stream queue only.
+    func adoptSession(radioId: UInt32, clientId: UInt32, tokRequest: UInt16, token: UInt32) {
+        appLog("Icom[control]: taking over this phone's previous session — clientId \(String(format: "%08x", clientId)) radioId \(String(format: "%08x", radioId)) token \(String(format: "%08x", token)) (this login was clientId \(String(format: "%08x", builder.myId)) token \(builder.token.map { String(format: "%08x", $0) } ?? "?"))")
+        builder.adopt(myId: clientId, remoteId: radioId, tokenRequest: tokRequest, token: token)
+        haveToken = true
     }
 
     init(host: String, controlPort: UInt16, civPort: UInt16, audioPort: UInt16,
@@ -82,21 +125,13 @@ final class IcomControlStream: IcomUDPStream {
             receiveToken()
 
         case StatusField.dataLength:
-            typealias t = TokenField
-            if current[t.reqReply].u8 == 0 {
-                send(data: builder.statusReply(to: current))
-            }
+            receiveStreamStatus()
 
         case LoginResponseField.dataLength:
             receiveLoginResponse()
 
         case ConnInfoField.dataLength:
-            typealias t = TokenField
-            if current[t.reqReply].u8 == 0 {
-                send(data: builder.connInfoReply(to: current))
-            } else {
-                invalidateResendTimer()
-            }
+            receiveRadioConnInfo()
 
         case CapabilitiesField.dataLength:
             receiveCapabilities()
@@ -122,6 +157,76 @@ final class IcomControlStream: IcomUDPStream {
         send(data: retryPacket)
         armResendTimer()
         onState?("Acknowledging token…")
+    }
+
+    /// The radio's 0x50 reply to our stream request (wfview status_packet;
+    /// kappanhang: "auth failed, try rebooting the radio" on 0xffffffff).
+    /// Never parsed before this build: a refused request looked exactly like
+    /// a healthy connection — login OK, serial/audio handshakes OK — with the
+    /// only symptoms being no PCM and no CI-V replies.
+    private func receiveStreamStatus() {
+        typealias s = StatusField
+        typealias t = TokenField
+        let error = current[s.error].u32
+        let disc = current[s.disc].u8
+        let reply = "\(current[t.requestReply].u8)/\(current[t.requestType].u8)"
+        if error != 0 {
+            appLog("Icom[control]: stream request REFUSED (error=\(String(format: "%08x", error)) reply=\(reply)) — the radio still holds another session; it must expire (or be taken over) before it streams to us")
+            onStreamStatus?(.refused)
+        } else if disc != 0 {
+            appLog("Icom[control]: radio disconnected our audio/CI-V streams (disc=1 reply=\(reply))")
+            onStreamStatus?(.radioDisconnected)
+        } else {
+            let civ = current[s.civPort].u16BE
+            let audio = current[s.audioPort].u16BE
+            appLog("Icom[control]: stream request granted — civPort=\(civ) audioPort=\(audio) (reply=\(reply))")
+            onStreamStatus?(.granted(civPort: civ, audioPort: audio))
+        }
+    }
+
+    /// The radio's own 0x90 status broadcast: who owns the streams (sent
+    /// after login and whenever a client connects, disconnects or changes
+    /// state). It is NOT a request and must not be echoed. Until this build
+    /// the port echoed it back with only the ids swapped, which made it a
+    /// stream REQUEST carrying the radio's payload — rx/tx disabled, zero
+    /// ports, i.e. "stop streaming to me" — every time the radio announced a
+    /// status change (such as after an over). wfview and kappanhang only
+    /// read it. Layout per wfview conninfo_packet (receive union).
+    private func receiveRadioConnInfo() {
+        typealias c = ControlField
+        typealias t = TokenField
+        typealias ci = ConnInfoField
+        invalidateResendTimer()
+        let busy = current[ci.busy].u32 != 0
+        let computer = current[ci.computer].asciiString
+        let ip = current[ci.ipAddress].map { String($0) }.joined(separator: ".")
+        let name = current[ci.radio].asciiString
+        guard busy else {
+            appLog("Icom[control]: radio status — \(name) available (no stream owner)")
+            onStreamStatus?(.available)
+            return
+        }
+        // The ids and token in this packet are the stream OWNER's — after a
+        // previous login of ours they differ from this session's (kappanhang).
+        let ownerRadioId = current[c.sendId].u32
+        let ownerClientId = current[c.recvId].u32
+        let ownerTokRequest = current[t.tokRequest].u16
+        let ownerToken = current[t.token].u32
+        let owner: StreamOwner
+        let ownerText: String
+        if ownerToken == builder.token, ownerClientId == builder.myId {
+            owner = .thisSession
+            ownerText = "this session"
+        } else if !localHost.isEmpty, ip == localHost {
+            owner = .previousSessionOfThisPhone(radioId: ownerRadioId, clientId: ownerClientId,
+                                                tokRequest: ownerTokRequest, token: ownerToken)
+            ownerText = "a PREVIOUS session of this phone"
+        } else {
+            owner = .other
+            ownerText = "another client"
+        }
+        appLog("Icom[control]: radio status — \(name) busy, streams owned by \"\(computer)\" (\(ip)) clientId=\(String(format: "%08x", ownerClientId)) token=\(String(format: "%08x", ownerToken)) — \(ownerText)")
+        onStreamStatus?(.busy(by: computer, ip: ip, owner: owner))
     }
 
     private func receiveToken() {
@@ -766,21 +871,5 @@ final class IcomAudioStream: IcomUDPStream {
         if !modemSamples.isEmpty {
             onRxAudio?(modemSamples)
         }
-    }
-}
-
-// MARK: - Reply-to helpers
-
-extension IcomPacketBuilder {
-    /// Echo a conninfo poll back to the radio with the reply flag set.
-    func connInfoReply(to request: Data) -> Data {
-        typealias c = ControlField
-        typealias t = TokenField
-        var r = request
-        r[c.sendId] = request[c.recvId]
-        r[c.recvId] = request[c.sendId]
-        r[t.code] = Data(le: PacketCode.connInfo)
-        r[t.res] = Data(le: PacketCode.connInfoRes)
-        return r
     }
 }

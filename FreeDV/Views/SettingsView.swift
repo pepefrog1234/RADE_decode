@@ -894,7 +894,9 @@ struct RadioSettingsSection: View {
     }
 
     private var statusText: String {
-        if radio.isConnected { return "Connected" }
+        if radio.isConnected {
+            return radio.streamStatusText.isEmpty ? "Connected" : radio.streamStatusText
+        }
         if isConnecting { return "Connecting…" }
         if !radio.statusText.isEmpty { return radio.statusText }
         return "Disconnected"

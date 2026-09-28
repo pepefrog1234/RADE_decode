@@ -31,6 +31,10 @@ final class IcomRadioController: ObservableObject {
     @Published private(set) var mode: RadioMode = .usb
     @Published private(set) var dataMode = false
     @Published private(set) var isTransmitting = false
+    /// Why the radio isn't streaming to us yet (holding a previous session,
+    /// in use by another client, …) — shown next to the connection state.
+    /// Empty once the streams are granted.
+    @Published private(set) var streamStatusText = ""
 
     var isConnected: Bool { connectionState == .connected }
 
@@ -62,6 +66,25 @@ final class IcomRadioController: ObservableObject {
     private var reconnectAttempts = 0
     private let maxReconnectAttempts = 5
 
+    // Stream grant state (main-thread confined). The radio streams audio and
+    // CI-V to exactly one session. After an unclean exit (crash, kill, WiFi
+    // drop) it keeps that session for a while and answers new stream
+    // requests with status error 0xffffffff; the login still succeeds and
+    // the serial/audio handshakes still complete, so nothing else looks
+    // wrong — the only symptoms are no PCM and no CI-V replies. A field log
+    // (JE2QGQ, 2026-09) showed the old code looping on exactly that: every
+    // 12 s a fresh login with a new id and no goodbye, refused again, for
+    // minutes. Now a refused request is retried on the SAME session (or the
+    // previous session is taken over, see StreamOwner) and every teardown
+    // says goodbye so our own sessions never become the stale one.
+    private var streamGranted = false
+    private var streamRefusals = 0
+    private var streamRequestAttempts = 0
+    private let maxStreamRequestAttempts = 24   // ≈ 2 min at the 5 s cadence
+    private var streamRetryGeneration = 0
+    private var sessionAdopted = false
+    private var adoptionPending = false
+
     /// Main thread only (called from the UI).
     func connect() {
         guard connectionState == .disconnected || isFailed else { return }
@@ -82,6 +105,13 @@ final class IcomRadioController: ObservableObject {
         onMain {
             self.connectionState = .connecting
             self.statusText = "Connecting…"
+            self.streamStatusText = ""
+            self.streamGranted = false
+            self.streamRefusals = 0
+            self.streamRequestAttempts = 0
+            self.streamRetryGeneration += 1
+            self.sessionAdopted = false
+            self.adoptionPending = false
         }
 
         let control = IcomControlStream(host: host, controlPort: controlPort,
@@ -102,6 +132,7 @@ final class IcomRadioController: ObservableObject {
             self?.civ.radioAddr = civAddr
         }
         control.onFullyConnected = { [weak self] in self?.startMediaStreams() }
+        control.onStreamStatus = { [weak self] status in self?.onMain { self?.handleStreamStatus(status) } }
 
         streamsLock.lock(); controlStream = control; streamsLock.unlock()
         control.start()
@@ -115,14 +146,20 @@ final class IcomRadioController: ObservableObject {
         onMain {
             self.connectionState = .disconnected
             self.statusText = "Disconnected"
+            self.streamStatusText = ""
+            self.streamRetryGeneration += 1
             self.isTransmitting = false
         }
     }
 
-    /// Detach and shut down all streams. Goodbye packets are only worth
-    /// sending on a live link (user-initiated disconnect); on a dead one the
-    /// streams are just cancelled. Stale callbacks are cleared so a dying
-    /// stream's events can't re-trigger reconnect logic.
+    /// Detach and shut down all streams. The goodbye (conninfo with rx/tx
+    /// off, disconnect, token removal) makes the radio release this session
+    /// at once; without it the radio keeps the session as a stale stream
+    /// owner and refuses the next login's streams for minutes — so it is
+    /// sent on every teardown, even when the link looks dead (usually only
+    /// the PCM stopped while the control link is fine; on a truly dead link
+    /// the datagrams are simply lost). Stale callbacks are cleared so a
+    /// dying stream's events can't re-trigger reconnect logic.
     private func teardownStreams(sendGoodbye: Bool) {
         streamsLock.lock()
         let control = controlStream, serial = serialStream, audio = audioStream
@@ -163,29 +200,138 @@ final class IcomRadioController: ObservableObject {
     // current audio-death episode (main-confined).
     private var audioNudgeAttempted = false
 
-    /// The radio stopped streaming PCM. First try re-sending the conninfo
-    /// over the (still healthy) control link — that usually restarts the
-    /// radio's audio session in under a second. Only if PCM stays dead for
-    /// another watchdog period escalate to a full reconnect. Main thread.
+    /// The radio stopped streaming PCM (or never started). If the streams
+    /// were never granted, re-request them on the SAME session — a fresh
+    /// login would only hand the radio one more stale session to hold — with
+    /// the PCM watchdog as the retry clock. Otherwise first re-send the
+    /// conninfo over the (still healthy) control link — that usually
+    /// restarts the radio's audio session in under a second — and only if
+    /// PCM stays dead for another watchdog period escalate to a full
+    /// reconnect. Main thread.
     private func handleAudioDeath() {
         guard !userInitiatedDisconnect, connectionState == .connected else {
             handleControlConnected(false)
             return
         }
+        if !streamGranted {
+            rearmAudioWatchdog()
+            scheduleStreamRequestRetry(after: 0.2)
+            return
+        }
         if !audioNudgeAttempted {
             audioNudgeAttempted = true
             appLog("Icom: audio PCM stopped — nudging with a fresh conninfo before reconnecting")
-            streamsLock.lock()
-            let control = controlStream, audio = audioStream
-            streamsLock.unlock()
-            control?.queue.async { control?.resendConnInfo() }
-            audio?.queue.async { audio?.rearmAfterNudge() }
+            requestStream()
+            rearmAudioWatchdog()
             // The flag is cleared only by onPcmResumed — if PCM stays dead,
             // the next watchdog firing escalates to a full reconnect.
         } else {
             appLog("Icom: conninfo nudge didn't revive the audio stream — full reconnect")
             audioNudgeAttempted = false
             handleControlConnected(false)
+        }
+    }
+
+    /// Send the stream request on the control link (any thread).
+    private func requestStream() {
+        streamsLock.lock(); let control = controlStream; streamsLock.unlock()
+        control?.queue.async { control?.requestStream() }
+    }
+
+    /// Give the radio one more PCM watchdog period (any thread).
+    private func rearmAudioWatchdog() {
+        streamsLock.lock(); let audio = audioStream; streamsLock.unlock()
+        audio?.queue.async { audio?.rearmAfterNudge() }
+    }
+
+    /// Retry the stream request after `delay` on the current session, up to
+    /// maxStreamRequestAttempts; then fall back to a full reconnect (with a
+    /// proper goodbye). Main thread only; a newer schedule supersedes.
+    private func scheduleStreamRequestRetry(after delay: TimeInterval) {
+        streamRetryGeneration += 1
+        let generation = streamRetryGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, generation == self.streamRetryGeneration,
+                  !self.streamGranted, !self.userInitiatedDisconnect,
+                  self.connectionState == .connected else { return }
+            self.streamRequestAttempts += 1
+            guard self.streamRequestAttempts <= self.maxStreamRequestAttempts else {
+                appLog("Icom: streams still not granted after \(self.maxStreamRequestAttempts) requests — full reconnect")
+                self.handleControlConnected(false)
+                return
+            }
+            appLog("Icom: re-requesting the streams (\(self.streamRequestAttempts)/\(self.maxStreamRequestAttempts))")
+            self.requestStream()
+        }
+    }
+
+    /// The radio streams to us now. Main thread only.
+    private func markStreamsGranted() {
+        let reopenCIV = streamRefusals > 0 || streamRequestAttempts > 0 || adoptionPending
+        streamGranted = true
+        streamRefusals = 0
+        streamRequestAttempts = 0
+        streamRetryGeneration += 1
+        adoptionPending = false
+        streamStatusText = ""
+        guard reopenCIV else { return }
+        // The CI-V open and the first polls went out while the radio wasn't
+        // listening to this session — redo them now that it is.
+        appLog("Icom: streams granted — reopening CI-V and re-polling the radio")
+        withSerial { serial in
+            serial.resendOpen()
+            serial.sendCiv(self.civ.readFrequencyFrame())
+            serial.sendCiv(self.civ.readModeFrame())
+        }
+        scheduleInitialFreeDVConfig()
+    }
+
+    /// Main thread only.
+    private func handleStreamStatus(_ status: IcomControlStream.StreamStatus) {
+        guard !userInitiatedDisconnect, connectionState == .connected else { return }
+        switch status {
+        case .granted:
+            markStreamsGranted()
+
+        case .refused:
+            streamGranted = false
+            streamRefusals += 1
+            streamStatusText = "IC-705 busy — previous session, waiting (\(streamRefusals))"
+            scheduleStreamRequestRetry(after: 5)
+
+        case .radioDisconnected:
+            streamGranted = false
+            streamStatusText = "IC-705 closed streams — re-requesting"
+            scheduleStreamRequestRetry(after: 0.5)
+
+        case .busy(let computer, _, let owner):
+            guard !streamGranted else { return }
+            switch owner {
+            case .thisSession:
+                // kappanhang treats this broadcast as the "streams opened"
+                // confirmation; the 0x50 grant normally lands first.
+                markStreamsGranted()
+            case .previousSessionOfThisPhone(let radioId, let clientId, let tokRequest, let token):
+                guard !sessionAdopted else { return }
+                sessionAdopted = true
+                adoptionPending = true
+                streamStatusText = "IC-705 held our previous session — taking over"
+                streamsLock.lock(); let control = controlStream; streamsLock.unlock()
+                control?.queue.async {
+                    control?.adoptSession(radioId: radioId, clientId: clientId,
+                                          tokRequest: tokRequest, token: token)
+                    control?.requestStream()
+                }
+            case .other:
+                streamStatusText = "IC-705 in use by \(computer)"
+            }
+
+        case .available:
+            // The previous owner let go (or nobody held the streams): ask now
+            // rather than waiting for the retry clock.
+            guard !streamGranted else { return }
+            streamStatusText = "IC-705 free — requesting streams"
+            requestStream()
         }
     }
 
@@ -213,7 +359,11 @@ final class IcomRadioController: ObservableObject {
 
     /// Tear down and schedule the next reconnect attempt. Main thread only.
     private func scheduleReconnect() {
-        teardownStreams(sendGoodbye: false)
+        // Say goodbye even though the link looks dead: usually only the PCM
+        // stopped while the control link is fine, and without the goodbye
+        // the radio keeps this session as a stale stream owner that refuses
+        // the next login's streams.
+        teardownStreams(sendGoodbye: true)
         guard reconnectAttempts < maxReconnectAttempts else {
             appLog("Icom: giving up after \(maxReconnectAttempts) reconnect attempts")
             connectionState = .failed("Connection lost")
@@ -222,9 +372,10 @@ final class IcomRadioController: ObservableObject {
         }
         reconnectAttempts += 1
         let attempt = reconnectAttempts
-        // First retry almost immediately (the sockets were just released);
-        // back off only if the radio stays unreachable.
-        let delay = attempt == 1 ? 0.5 : min(Double(attempt - 1) * 2.0, 8.0)
+        // First retry right after the goodbye grace has released the sockets
+        // (0.3 s, see teardownStreams); back off only if the radio stays
+        // unreachable.
+        let delay = attempt == 1 ? 1.0 : min(Double(attempt - 1) * 2.0, 8.0)
         connectionState = .connecting
         statusText = "Connection lost — reconnecting (\(attempt)/\(maxReconnectAttempts))…"
         appLog("Icom: link lost — reconnect attempt \(attempt)/\(maxReconnectAttempts) in \(String(format: "%.1f", delay)) s")
@@ -296,8 +447,12 @@ final class IcomRadioController: ObservableObject {
         audio.onState = { text in appLog("Icom[audio]: \(text)") }
         audio.onConnected = { [weak self] up in
             appLog("Icom[audio]: connected=\(up)")
-            // The radio can silently stop streaming PCM while its control
-            // session stays alive (a firmware quirk after some overs).
+            // The radio can stop streaming PCM while its control session
+            // stays alive. After an over it broadcasts its status, and until
+            // this build the app echoed that back as a stream request with
+            // rx/tx OFF (see IcomControlStream.receiveRadioConnInfo) — the
+            // "firmware quirk after some overs". A genuine radio-side stop is
+            // handled the same way: nudge, then reconnect.
             if !up { self?.onMain { self?.handleAudioDeath() } }
         }
         audio.onPcmResumed = { [weak self] in

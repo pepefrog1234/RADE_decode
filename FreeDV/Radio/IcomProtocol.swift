@@ -29,6 +29,9 @@ extension Data {
     var u8: UInt8 { readInt(UInt8.self) }
     var u16: UInt16 { readInt(UInt16.self) }
     var u32: UInt32 { readInt(UInt32.self) }
+    /// Big-endian 16-bit read (the radio's status reply carries its stream
+    /// ports big-endian).
+    var u16BE: UInt16 { UInt16(bigEndian: u16) }
 
     /// ASCII string, dropping NUL padding.
     var asciiString: String {
@@ -142,14 +145,22 @@ enum TokenField {
     static let tokRequest = (0x1a, 2)
     static let token    = (0x1c, 4)
     static let commCap  = (0x27, 2)
-    static let reqReply = (0x29, 1)
+    /// Request/reply flag and request type (wfview `requestreply` @0x14,
+    /// `requesttype` @0x15). Our requests write them through `code`/`res`
+    /// above (the same bytes, carved differently); the radio answers with
+    /// requestreply 0x02 and sends its status broadcasts with 0x03.
+    static let requestReply = (0x14, 1)
+    static let requestType  = (0x15, 1)
     static let macAddr  = (0x2a, 6)
 }
 
+/// The radio's 0x50 reply to a stream request (wfview `status_packet`).
 enum StatusField {
     static let dataLength = 0x50
-    static let civPort   = (0x40, 4)   // big-endian
-    static let audioPort = (0x44, 4)   // big-endian
+    static let error     = (0x30, 4)   // 0xffffffff = request refused
+    static let disc      = (0x40, 1)   // 1 = the radio tore the streams down
+    static let civPort   = (0x42, 2)   // big-endian
+    static let audioPort = (0x46, 2)   // big-endian
 }
 
 enum LoginResponseField {
@@ -178,6 +189,13 @@ enum ConnInfoField {
     static let audioPort = (0x80, 4)   // big-endian
     static let txBuffer  = (0x84, 4)
     static let convert   = (0x88, 1)
+    // Receive variant — the radio's own status broadcast (wfview
+    // `conninfo_packet` receive union, kappanhang's captured packets): who
+    // owns the audio/CI-V streams. Its ids (0x08/0x0c) and token (0x1a/0x1c)
+    // are the OWNER's, which may be an earlier login of ours.
+    static let busy      = (0x60, 4)
+    static let computer  = (0x64, 16)
+    static let ipAddress = (0x84, 4)   // network byte order
 }
 
 enum CapabilitiesField {

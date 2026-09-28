@@ -83,6 +83,8 @@ class TransceiverViewModel: ObservableObject {
     @Published var radioConnected = false
     @Published var radioConnecting = false
     @Published var radioStatusText = ""
+    /// Why the connected radio isn't streaming yet (empty when it is).
+    @Published var radioStreamStatusText = ""
     @Published var radioName = ""
     @Published var radioFrequencyHz: UInt64 = 0
     @Published var radioMode: RadioMode = .usb
@@ -203,6 +205,7 @@ class TransceiverViewModel: ObservableObject {
                     self.radioConnected = radio.isConnected
                     if case .connecting = radio.connectionState { self.radioConnecting = true } else { self.radioConnecting = false }
                     self.radioStatusText = radio.statusText
+                    self.radioStreamStatusText = radio.streamStatusText
                     self.radioName = radio.radioName
                     self.radioFrequencyHz = radio.frequencyHz
                     self.radioMode = radio.mode
