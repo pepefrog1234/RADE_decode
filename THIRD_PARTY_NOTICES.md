@@ -4,6 +4,7 @@ This project includes third-party software components. Their original licenses a
 
 ## 1) RADE Modem Library
 - Path: `Libraries/radae/`
+- Upstream: https://github.com/freedv/rade_c, vendored at commit `be66f39` (2026-11-17, API 2.4). Files that exist upstream are unmodified copies of its `src/`, except for the include guard added to `_kiss_fft_guts.h` for the unity build. `rade_all.c` (the unity build), `rade_nnet.c`, `rade_weights.c` and the config/opus shim headers are local build glue.
 - Copyright: David Rowe and contributors
 - License: BSD-2-Clause-style (as stated in file headers, e.g. `Libraries/radae/rade_api.h`)
 

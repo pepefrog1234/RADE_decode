@@ -8,6 +8,13 @@ LIBRARY_SEARCH_PATHS = $(inherited) $(SRCROOT)/Libraries/opus/lib
 OTHER_LDFLAGS = $(inherited) -lopus
 GCC_PREPROCESSOR_DEFINITIONS = $(inherited) IS_BUILDING_RADE_API=1 RADE_PYTHON_FREE=1 HAVE_CONFIG_H=1 USE_LIBOPUS=1
 
+// --- Release: compile the C library for speed (-O2), not size (-Os) ---
+// rade_c's V1 acquisition search is written to be auto-vectorised, which the
+// compiler only does from -O2 up. Measured on arm64 with rade_c be66f39:
+// searching for a signal costs ~30% more CPU at -Os than the previous library
+// did, and ~2.4x less at -O2. Decoder output is bit-identical at either level.
+GCC_OPTIMIZATION_LEVEL[config=Release] = 2
+
 // --- Simulator builds: exclude C sources and libopus (no arm64-simulator .a) ---
 EXCLUDED_SOURCE_FILE_NAMES[sdk=iphonesimulator*] = rade_all.c rade_nnet.c EooCallsignCodec.cpp eoo_callsign_codec_c.cpp
 OTHER_LDFLAGS[sdk=iphonesimulator*] = $(inherited)
