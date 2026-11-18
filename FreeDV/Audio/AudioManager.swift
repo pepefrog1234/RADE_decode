@@ -750,7 +750,7 @@ class AudioManager: ObservableObject {
         let newMode: AVAudioSession.Mode = background ? .default : .measurement
         let newCategory: AVAudioSession.Category = background ? .playAndRecord : preferredSessionCategoryForCurrentState()
         let newOptions: AVAudioSession.CategoryOptions = background
-            ? [.allowBluetooth, .defaultToSpeaker]
+            ? [.allowBluetoothHFP, .defaultToSpeaker]
             : preferredSessionOptionsForCurrentState()
         let currentMode = session.mode
         let currentCategory = session.category
@@ -1029,7 +1029,7 @@ class AudioManager: ObservableObject {
     }
     
     private func preferredSessionOptionsForCurrentState() -> AVAudioSession.CategoryOptions {
-        return [.allowBluetooth, .defaultToSpeaker]
+        return [.allowBluetoothHFP, .defaultToSpeaker]
     }
     
     /// Foreground RX isolation mode — disabled so decoded audio plays through

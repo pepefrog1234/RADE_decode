@@ -109,7 +109,7 @@ class AudioFilePlayer: NSObject, AVAudioPlayerDelegate {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playAndRecord, mode: .measurement,
-                                  options: [.allowBluetooth, .defaultToSpeaker])
+                                  options: [.allowBluetoothHFP, .defaultToSpeaker])
         #endif
     }
     
@@ -138,7 +138,7 @@ class AudioFilePlayer: NSObject, AVAudioPlayerDelegate {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playAndRecord, mode: .measurement,
-                                      options: [.allowBluetooth, .defaultToSpeaker])
+                                      options: [.allowBluetoothHFP, .defaultToSpeaker])
             #endif
         }
     }
@@ -283,7 +283,7 @@ struct SessionSummaryCard: View {
             HStack(spacing: 20) {
                 StatItem(label: "Device", value: session.audioDevice, color: .primary)
                 StatItem(label: "Frames", value: "\(session.totalModemFrames)", color: .primary)
-                if let filename = session.audioFilename {
+                if session.audioFilename != nil {
                     StatItem(label: "Recording", value: formatFileSize(session.audioFileSize), color: .orange)
                 }
             }
