@@ -382,6 +382,10 @@ class RADEWrapper {
             // Update status
             let status = RADERxStatus()
             let syncVal = rade_sync(r)
+            // rade_rx() reports an end-of-over and drops back to search in the
+            // same call, so rade_sync() already reads 0 on the EOO frame. EOO
+            // eligibility is therefore judged on the sync run leading up to it.
+            let syncedFramesBeforeThisFrame = consecutiveSyncedFrames
             if syncVal != 0 {
                 status.syncState = .synced
                 consecutiveSyncedFrames += 1
@@ -411,9 +415,8 @@ class RADEWrapper {
             if hasEoo != 0 && nEooBits > 0 {
                 let minEooSnrForDecode: Float = 6.0
                 let minEooRmsForDecode: Float = 0.03
-                let canAttemptDecode = status.syncState == .synced
+                let canAttemptDecode = syncedFramesBeforeThisFrame >= minSyncedFramesForEoo
                     && status.snr >= minEooSnrForDecode
-                    && consecutiveSyncedFrames >= minSyncedFramesForEoo
                     && (rxCallCount - lastEooAttemptFrame) >= minFramesBetweenEooAttempts
                 if !canAttemptDecode {
                     continue
