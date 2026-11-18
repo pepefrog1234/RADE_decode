@@ -796,6 +796,7 @@ struct RadioSettingsSection: View {
     @AppStorage("radioEnableTx") private var enableTx = true
     @AppStorage("txMicGainDb") private var txMicGainDb: Double = 0
     @State private var password = ""
+    @State private var showPassword = false
 
     private var radioSelected: Bool { audioSourceRaw == AudioInputSource.icomRadio.rawValue }
 
@@ -836,12 +837,29 @@ struct RadioSettingsSection: View {
                 HStack {
                     Text("Password")
                     Spacer()
-                    SecureField("radio password", text: $password)
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 180)
-                        .onChange(of: password) { _, newValue in
-                            RadioSettings.password = newValue
+                    // Toggleable visibility: phone keyboards invite typos and a
+                    // masked-only field gives no way to verify what was entered.
+                    Group {
+                        if showPassword {
+                            TextField("radio password", text: $password)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        } else {
+                            SecureField("radio password", text: $password)
                         }
+                    }
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 180)
+                    .onChange(of: password) { _, newValue in
+                        RadioSettings.password = newValue
+                    }
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
                 }
                 Toggle("Enable Transmit", isOn: $enableTx)
                 if enableTx {
